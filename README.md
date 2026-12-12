@@ -9,8 +9,7 @@ A read-only, zero-infrastructure telemetry collector designed for **Accmoveon Cl
 Click the button matching your engagement scope to launch Google Cloud Shell, clone this repository, and run the read-only collector automatically:
 
 * **Package A (FinOps, Billing & Compute Optimization):**
-  [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/AccmoveonDev/gcp-audit-collector&cloudshell_tutorial=tutorial.md&cloudshell_command=bash%20collect_gcp_telemetry.sh%20A)
-
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/AccmoveonDev/gcp-audit-collector&cloudshell_tutorial=tutorial.md)
 * **Package B (Full Architecture, Security, Databases & GenAI Audit):**
   [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/AccmoveonDev/gcp-audit-collector&cloudshell_tutorial=tutorial.md&cloudshell_command=bash%20collect_gcp_telemetry.sh%20B)
 
