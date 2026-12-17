@@ -15,3 +15,4 @@ Click the **Play (`▶`)** icon on the right side of the command block below mat
 ### Option A — Package A (FinOps, Billing & Compute Optimization)
 ```bash
 bash collect_gcp_telemetry.sh A
+```
