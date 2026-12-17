@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Accmoveon Technologies - Enterprise GCP Telemetry Collector (v2.1)
+# Accmoveon Technologies - Enterprise GCP Telemetry Collector (v2.2)
 # Supports: Read-Only IAM + Optional Auto-Enable APIs | Package A & B Scoping
 # ==============================================================================
 set -uo pipefail
@@ -8,10 +8,14 @@ set -uo pipefail
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 export PYTHONWARNINGS="ignore"
 
-# Toggle auto-enablement of APIs (if read-only IAM lacks serviceusage.services.enable, it skips cleanly)
-AUTO_ENABLE_APIS="${AUTO_ENABLE_APIS:-true}"
+# Normalize boolean flag for valid JSON manifest
+RAW_AUTO_ENABLE=$(echo "${AUTO_ENABLE_APIS:-true}" | tr '[:upper:]' '[:lower:]')
+if [[ "$RAW_AUTO_ENABLE" == "true" || "$RAW_AUTO_ENABLE" == "1" || "$RAW_AUTO_ENABLE" == "yes" ]]; then
+  AUTO_ENABLE_APIS="true"
+else
+  AUTO_ENABLE_APIS="false"
+fi
 
-# Default regions & zones when a project has no active VMs or no region is specified
 DEFAULT_REGIONS="${DEFAULT_REGIONS:-asia-south1 us-central1 europe-west1}"
 DEFAULT_ZONES="${DEFAULT_ZONES:-asia-south1-a asia-south1-b us-central1-a europe-west1-b}"
 BILLING_LOOKBACK_DAYS="${BILLING_LOOKBACK_DAYS:-30}"
@@ -29,7 +33,6 @@ mkdir -p "$OUT_DIR"
 MANIFEST="$OUT_DIR/_audit_manifest.json"
 ERROR_LOG="$OUT_DIR/execution_errors.log"
 BILLING_CSV="$OUT_DIR/enterprise_gcp_billing.csv"
-BILLING_HEADER_WRITTEN=false
 
 touch "$ERROR_LOG"
 
@@ -49,7 +52,7 @@ cat <<EOF > "$MANIFEST"
 {
   "vendor": "Accmoveon Technologies",
   "collector": "GCP-Enterprise-ReadOnly",
-  "version": "2.1",
+  "version": "2.2",
   "package_scope": "Package $PACKAGE",
   "auto_enable_apis": $AUTO_ENABLE_APIS,
   "billing_lookback_days": $BILLING_LOOKBACK_DAYS,
@@ -105,7 +108,7 @@ safe_run() {
 }
 
 echo "======================================================================"
-echo " Accmoveon Technologies | Enterprise Cloud Assessment Collector v2.1"
+echo " Accmoveon Technologies | Enterprise Cloud Assessment Collector v2.2"
 echo " Scope: Package $PACKAGE | Auto-Enable APIs: $AUTO_ENABLE_APIS"
 echo "======================================================================"
 
@@ -163,14 +166,12 @@ for PROJ in $PROJECTS; do
   P_DIR="$OUT_DIR/$PROJ"
   mkdir -p "$P_DIR"/{finops,inventory,security,databases,genai}
 
-  # Always initialize billing_export_raw.csv with standard header
   RAW_BILLING_FILE="$P_DIR/finops/billing_export_raw.csv"
   echo "project_id,project_name,service_description,sku_description,resource_name,region,labels,usage_amount,usage_unit,net_cost" > "$RAW_BILLING_FILE"
 
   ENABLED_APIS=$(gcloud services list --project="$PROJ" --enabled --format="value(config.name)" 2>>"$ERROR_LOG" || true)
   echo "$ENABLED_APIS" > "$P_DIR/enabled_apis.txt"
 
-  # Ensure core APIs are enabled if permitted
   for REQ_API in \
     "cloudbilling.googleapis.com" \
     "compute.googleapis.com" \
@@ -184,15 +185,12 @@ for PROJ in $PROJECTS; do
   done
 
   if [ "$PACKAGE" == "B" ]; then
-    for PKG_B_API in \
-      "sqladmin.googleapis.com" ; do
+    for PKG_B_API in "sqladmin.googleapis.com"; do
       ensure_api_enabled "$PROJ" "$PKG_B_API" || true
     done
   fi
 
-  # --------------------------------------------------------------------------
   # 1. Billing Mapping & BigQuery Resource-Level Cost Export
-  # --------------------------------------------------------------------------
   if is_api_enabled "cloudbilling.googleapis.com"; then
     safe_run "Billing Account Mapping" "$P_DIR/finops/billing_account.json" \
       gcloud beta billing projects describe "$PROJ" --format=json
@@ -208,7 +206,7 @@ for PROJ in $PROJECTS; do
       sku.description AS sku_description,
       IFNULL(resource.name, 'UNSPECIFIED') AS resource_name,
       IFNULL(location.region, 'global') AS region,
-      REPLACE(TO_JSON_STRING(labels), '\"', '\"\"') AS labels,
+      TO_JSON_STRING(labels) AS labels,
       ROUND(SUM(usage.amount), 2) AS usage_amount,
       ANY_VALUE(usage.unit) AS usage_unit,
       ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS net_cost
@@ -224,11 +222,6 @@ for PROJ in $PROJECTS; do
       if [ -s "$TMP_BQ_OUT" ] && [ "$(wc -l < "$TMP_BQ_OUT")" -gt 1 ]; then
         cp "$TMP_BQ_OUT" "$RAW_BILLING_FILE"
         log_ok "Exported $(($(wc -l < "$RAW_BILLING_FILE") - 1)) billing rows to $RAW_BILLING_FILE"
-        if [ "$BILLING_HEADER_WRITTEN" = false ]; then
-          head -n 1 "$RAW_BILLING_FILE" > "$BILLING_CSV"
-          BILLING_HEADER_WRITTEN=true
-        fi
-        tail -n +2 "$RAW_BILLING_FILE" >> "$BILLING_CSV"
       else
         log_skip "No billed usage rows for project $PROJ in last ${BILLING_LOOKBACK_DAYS} days"
       fi
@@ -240,9 +233,7 @@ for PROJ in $PROJECTS; do
     log_skip "BigQuery Detailed Billing Export not found; header written to $RAW_BILLING_FILE (will synthesize inventory baseline)"
   fi
 
-  # --------------------------------------------------------------------------
-  # 2. Compute, Disks, Static IPs (Unattached/Without VMs), VPC & Subnets
-  # --------------------------------------------------------------------------
+  # 2. Compute, Disks, Static IPs, VPC & Subnets
   DISCOVERED_ZONES=""
   DISCOVERED_REGIONS=""
 
@@ -250,9 +241,8 @@ for PROJ in $PROJECTS; do
     safe_run "Compute Instances" "$P_DIR/inventory/compute_instances.json" \
       gcloud compute instances list --project="$PROJ" --format=json
 
-    # All disks + unattached disks (no attached users)
     if gcloud compute disks list --project="$PROJ" --format=json > "$P_DIR/inventory/all_disks.json" 2>>"$ERROR_LOG"; then
-      python3 -c '
+      UNATTACHED_COUNT=$(python3 -c '
 import json, sys
 src, dst = sys.argv[1], sys.argv[2]
 with open(src, encoding="utf-8") as f:
@@ -260,15 +250,15 @@ with open(src, encoding="utf-8") as f:
 unattached = [d for d in disks if not d.get("users")]
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(unattached, f, indent=2)
-' "$P_DIR/inventory/all_disks.json" "$P_DIR/inventory/unattached_disks.json" 2>>"$ERROR_LOG"
-      log_ok "Unattached Persistent Disks ($(python3 -c 'import json; print(len(json.load(open("'"$P_DIR/inventory/unattached_disks.json"'"))))' 2>/dev/null || echo 0) found)"
+print(len(unattached))
+' "$P_DIR/inventory/all_disks.json" "$P_DIR/inventory/unattached_disks.json" 2>>"$ERROR_LOG" || echo "0")
+      log_ok "Unattached Persistent Disks (${UNATTACHED_COUNT} found)"
     else
       echo "[]" > "$P_DIR/inventory/all_disks.json"
       echo "[]" > "$P_DIR/inventory/unattached_disks.json"
       log_skip "Compute Disks list"
     fi
 
-    # All static/allocated addresses + explicit IPs without VMs / unattached
     if gcloud compute addresses list --project="$PROJ" --format=json > "$P_DIR/inventory/all_addresses.json" 2>>"$ERROR_LOG"; then
       python3 -c '
 import json, sys
@@ -276,10 +266,7 @@ src, dst_unused, dst_no_vm = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(src, encoding="utf-8") as f:
     addrs = json.load(f)
 unused = [a for a in addrs if a.get("status") == "RESERVED" and not a.get("users")]
-no_vm = [
-    a for a in addrs
-    if not any("/instances/" in u for u in a.get("users", []))
-]
+no_vm = [a for a in addrs if not any("/instances/" in u for u in a.get("users", []))]
 with open(dst_unused, "w", encoding="utf-8") as f:
     json.dump(unused, f, indent=2)
 with open(dst_no_vm, "w", encoding="utf-8") as f:
@@ -300,32 +287,30 @@ with open(dst_no_vm, "w", encoding="utf-8") as f:
 
     VM_ZONES=$(gcloud compute instances list --project="$PROJ" --format="value(zone.basename())" 2>>"$ERROR_LOG" | sort -u || true)
     DISK_ZONES=$(python3 -c '
-import json
+import json, sys
 try:
-    for d in json.load(open("'"$P_DIR/inventory/all_disks.json"'")):
+    for d in json.load(open(sys.argv[1], encoding="utf-8")):
         z = d.get("zone", "").split("/")[-1]
         if z: print(z)
 except Exception: pass
-' 2>>"$ERROR_LOG" | sort -u || true)
+' "$P_DIR/inventory/all_disks.json" 2>>"$ERROR_LOG" | sort -u || true)
     DISCOVERED_ZONES=$(printf "%s\n%s\n" "$VM_ZONES" "$DISK_ZONES" | sed '/^$/d' | sort -u || true)
 
     IP_REGS=$(python3 -c '
-import json
+import json, sys
 try:
-    for a in json.load(open("'"$P_DIR/inventory/all_addresses.json"'")):
+    for a in json.load(open(sys.argv[1], encoding="utf-8")):
         r = a.get("region", "").split("/")[-1]
         if r: print(r)
 except Exception: pass
-' 2>>"$ERROR_LOG" | sort -u || true)
+' "$P_DIR/inventory/all_addresses.json" 2>>"$ERROR_LOG" | sort -u || true)
     ZONE_REGS=$(echo "$DISCOVERED_ZONES" | sed -E 's/-[a-z0-9]+$//' | sed '/^$/d' | sort -u || true)
     DISCOVERED_REGIONS=$(printf "%s\n%s\n" "$ZONE_REGS" "$IP_REGS" | sed '/^$/d' | sort -u || true)
   else
     log_skip "Compute Engine API not enabled on $PROJ"
   fi
 
-  # --------------------------------------------------------------------------
   # 3. Cloud Run, GKE, Cloud Functions, Artifact Registry & Pub/Sub
-  # --------------------------------------------------------------------------
   if is_api_enabled "run.googleapis.com"; then
     safe_run "Cloud Run Services" "$P_DIR/inventory/cloud_run.json" \
       gcloud run services list --project="$PROJ" --platform=managed --format=json
@@ -333,13 +318,14 @@ except Exception: pass
       gcloud run jobs list --project="$PROJ" --format=json
 
     RUN_REGS=$(python3 -c '
-import json
+import json, sys
 try:
-    for s in json.load(open("'"$P_DIR/inventory/cloud_run.json"'")):
-        r = s.get("metadata", {}).get("labels", {}).get("cloud.googleapis.com/location") or s.get("region", "")
+    for s in json.load(open(sys.argv[1], encoding="utf-8")):
+        labels = (s.get("metadata") or {}).get("labels") or {}
+        r = labels.get("cloud.googleapis.com/location") or s.get("region") or ""
         if r: print(r)
 except Exception: pass
-' 2>>"$ERROR_LOG" | sort -u || true)
+' "$P_DIR/inventory/cloud_run.json" 2>>"$ERROR_LOG" | sort -u || true)
     DISCOVERED_REGIONS=$(printf "%s\n%s\n" "$DISCOVERED_REGIONS" "$RUN_REGS" | sed '/^$/d' | sort -u || true)
   fi
 
@@ -347,13 +333,15 @@ except Exception: pass
     safe_run "GKE Clusters" "$P_DIR/inventory/gke_clusters.json" \
       gcloud container clusters list --project="$PROJ" --format=json
     GKE_LOCS=$(python3 -c '
-import json
+import json, sys
 try:
-    for c in json.load(open("'"$P_DIR/inventory/gke_clusters.json"'")):
+    for c in json.load(open(sys.argv[1], encoding="utf-8")):
         loc = c.get("location", "")
-        if loc: print(loc.split("-")[0] + "-" + loc.split("-")[1] if len(loc.split("-")) >= 2 else loc)
+        parts = loc.split("-")
+        if len(parts) >= 2: print(parts[0] + "-" + parts[1])
+        elif loc: print(loc)
 except Exception: pass
-' 2>>"$ERROR_LOG" | sort -u || true)
+' "$P_DIR/inventory/gke_clusters.json" 2>>"$ERROR_LOG" | sort -u || true)
     DISCOVERED_REGIONS=$(printf "%s\n%s\n" "$DISCOVERED_REGIONS" "$GKE_LOCS" | sed '/^$/d' | sort -u || true)
   fi
 
@@ -379,13 +367,10 @@ except Exception: pass
       gcloud storage buckets list --project="$PROJ" --format="json(name,location,storageClass,iamConfiguration)"
   fi
 
-  # Apply default zones/regions if none were discovered (ensures recommender & CUD files are generated)
   TARGET_ZONES="${DISCOVERED_ZONES:-$DEFAULT_ZONES}"
   TARGET_REGIONS="${DISCOVERED_REGIONS:-$DEFAULT_REGIONS}"
 
-  # --------------------------------------------------------------------------
-  # 4. Recommender APIs (VM Right-Sizing, Idle Disks, Idle IPs, CUDs)
-  # --------------------------------------------------------------------------
+  # 4. Recommender APIs
   if is_api_enabled "recommender.googleapis.com"; then
     for ZONE in $TARGET_ZONES; do
       safe_run "VM Right-Sizing ($ZONE)" "$P_DIR/finops/vm_rec_${ZONE}.json" \
@@ -416,9 +401,7 @@ except Exception: pass
     done
   fi
 
-  # --------------------------------------------------------------------------
-  # 5. GenAI / Vertex AI Telemetry (Endpoints, Models, Index Endpoints)
-  # --------------------------------------------------------------------------
+  # 5. GenAI / Vertex AI Telemetry
   AI_REGIONS="${DISCOVERED_REGIONS:-$DEFAULT_REGIONS}"
   if is_api_enabled "aiplatform.googleapis.com"; then
     for AI_REG in $AI_REGIONS; do
@@ -438,7 +421,6 @@ except Exception: pass
     done
   fi
 
-  # Build GenAI folder summary & zero-PII agentic trace schema reference
   python3 -c '
 import glob, json, os, sys
 p_dir, proj = sys.argv[1], sys.argv[2]
@@ -466,9 +448,7 @@ with open(os.path.join(genai_dir, "genai_inventory_summary.json"), "w", encoding
     json.dump(summary, out, indent=2)
 ' "$P_DIR" "$PROJ" 2>>"$ERROR_LOG" || true
 
-  # --------------------------------------------------------------------------
   # 6. PACKAGE B ONLY: IAM Policy, Security Command Center & Databases
-  # --------------------------------------------------------------------------
   if [ "$PACKAGE" == "B" ]; then
     safe_run "Project IAM Policy" "$P_DIR/security/iam_policy.json" \
       gcloud projects get-iam-policy "$PROJ" --format=json
@@ -493,9 +473,7 @@ with open(os.path.join(genai_dir, "genai_inventory_summary.json"), "w", encoding
   fi
 done
 
-# ------------------------------------------------------------------------------
-# 7. Build Enriched enterprise_gcp_billing.csv (Billing + IAM/Security + Assets)
-# ------------------------------------------------------------------------------
+# 7. Build Enriched enterprise_gcp_billing.csv (Fixed f-string syntax)
 python3 -c '
 import csv, glob, json, os, sys
 
@@ -510,7 +488,6 @@ fieldnames = [
 rows_out = []
 rec_idx = 1
 
-# Collect IAM & bucket posture per project
 proj_iam = {}
 public_buckets = set()
 for entry in sorted(os.listdir(out_dir)):
@@ -538,7 +515,6 @@ for entry in sorted(os.listdir(out_dir)):
         except Exception:
             pass
 
-# 1) Consume any rows exported from BigQuery billing
 bq_rows_found = 0
 for raw_f in sorted(glob.glob(os.path.join(out_dir, "*", "finops", "billing_export_raw.csv"))):
     with open(raw_f, newline="", encoding="utf-8") as f:
@@ -576,7 +552,6 @@ for raw_f in sorted(glob.glob(os.path.join(out_dir, "*", "finops", "billing_expo
             })
             rec_idx += 1
 
-# 2) If BigQuery billing export had no rows, build resource inventory records so Package A/B has structured items
 if bq_rows_found == 0:
     for entry in sorted(os.listdir(out_dir)):
         p_path = os.path.join(out_dir, entry)
@@ -585,14 +560,14 @@ if bq_rows_found == 0:
         principal, role = proj_iam.get(entry, ("NONE", "NONE"))
         inv_dir = os.path.join(p_path, "inventory")
 
-        # Cloud Run services
         cr_file = os.path.join(inv_dir, "cloud_run.json")
         if os.path.exists(cr_file):
             try:
                 for svc in json.load(open(cr_file, encoding="utf-8")):
-                    meta = svc.get("metadata", {})
-                    name = meta.get("name", "cloud-run-service")
-                    reg = meta.get("labels", {}).get("cloud.googleapis.com/location", "global")
+                    meta = svc.get("metadata") or {}
+                    labels = meta.get("labels") or {}
+                    name = meta.get("name") or svc.get("name") or "cloud-run-service"
+                    reg = labels.get("cloud.googleapis.com/location") or svc.get("region") or "global"
                     rows_out.append({
                         "record_id": f"GCP-{rec_idx:03d}",
                         "project_id": entry,
@@ -604,7 +579,7 @@ if bq_rows_found == 0:
                         "iam_principal": principal,
                         "iam_role": role,
                         "public_or_exposure": "NONE",
-                        "labels": json.dumps(meta.get("labels", {})),
+                        "labels": json.dumps(labels),
                         "usage_amount": "1",
                         "usage_unit": "service",
                         "net_cost": "0.00",
@@ -614,19 +589,19 @@ if bq_rows_found == 0:
             except Exception:
                 pass
 
-        # Static IPs without VMs
         ip_file = os.path.join(inv_dir, "static_ips_without_vms.json")
         if os.path.exists(ip_file):
             try:
                 for ip in json.load(open(ip_file, encoding="utf-8")):
-                    reg = ip.get("region", "global").split("/")[-1]
+                    reg = (ip.get("region") or "global").split("/")[-1]
+                    ip_status = ip.get("status") or "RESERVED"
                     rows_out.append({
                         "record_id": f"GCP-{rec_idx:03d}",
                         "project_id": entry,
                         "project_name": entry,
                         "service_description": "Compute Engine",
-                        "sku_description": f"Static IP ({ip.get(\"status\", \"RESERVED\")})",
-                        "resource_name": ip.get("name", "ip-address"),
+                        "sku_description": f"Static IP ({ip_status})",
+                        "resource_name": ip.get("name") or "ip-address",
                         "region": reg,
                         "iam_principal": principal,
                         "iam_role": role,
@@ -641,12 +616,11 @@ if bq_rows_found == 0:
             except Exception:
                 pass
 
-        # Unattached disks
         dk_file = os.path.join(inv_dir, "unattached_disks.json")
         if os.path.exists(dk_file):
             try:
                 for dk in json.load(open(dk_file, encoding="utf-8")):
-                    zone = dk.get("zone", "").split("/")[-1]
+                    zone = (dk.get("zone") or "").split("/")[-1]
                     reg = "-".join(zone.split("-")[:2]) if "-" in zone else "global"
                     rows_out.append({
                         "record_id": f"GCP-{rec_idx:03d}",
@@ -654,13 +628,13 @@ if bq_rows_found == 0:
                         "project_name": entry,
                         "service_description": "Compute Engine",
                         "sku_description": "Unattached Persistent Disk",
-                        "resource_name": dk.get("name", "disk"),
+                        "resource_name": dk.get("name") or "disk",
                         "region": reg,
                         "iam_principal": principal,
                         "iam_role": role,
                         "public_or_exposure": "UNATTACHED_DISK",
-                        "labels": json.dumps(dk.get("labels", {})),
-                        "usage_amount": str(dk.get("sizeGb", "0")),
+                        "labels": json.dumps(dk.get("labels") or {}),
+                        "usage_amount": str(dk.get("sizeGb") or "0"),
                         "usage_unit": "gibibyte",
                         "net_cost": "0.00",
                         "data_source": "inventory_fallback"
