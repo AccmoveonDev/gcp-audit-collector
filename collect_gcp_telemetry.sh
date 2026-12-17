@@ -8,12 +8,21 @@ set -uo pipefail
 # 1. Enforce strict non-interactive mode (prevents "(y/N)" prompts on disabled APIs)
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
-PACKAGE="${1:-B}" # Default to Package B (Full Audit) if not passed
+# Package selection (defaults to B; normalizes lowercase 'a'/'b')
+RAW_PKG="${1:-B}"
+PACKAGE=$(echo "$RAW_PKG" | tr '[:lower:]' '[:upper:]')
+if [[ "$PACKAGE" != "A" && "$PACKAGE" != "B" ]]; then
+  echo "Invalid package '$RAW_PKG'. Use 'A' or 'B'. Defaulting to 'B'."
+  PACKAGE="B"
+fi
+
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUT_DIR="accmoveon_gcp_audit_pkg${PACKAGE}_${TIMESTAMP}"
 mkdir -p "$OUT_DIR"
 MANIFEST="$OUT_DIR/_audit_manifest.json"
 ERROR_LOG="$OUT_DIR/execution_errors.log"
+BILLING_CSV="$OUT_DIR/enterprise_gcp_billing.csv"
+BILLING_HEADER_WRITTEN=false
 
 # Colors for clean client-facing terminal UX
 GREEN='\033[0;32m'
@@ -25,32 +34,36 @@ log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
 log_ok()   { echo -e "${GREEN}[OK]${NC}   $1"; }
 log_skip() { echo -e "${YELLOW}[SKIP]${NC} $1"; }
 
+EXECUTOR_ACCOUNT=$(gcloud config get-value account 2>/dev/null || echo 'unknown')
+TIMESTAMP_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
 # Initialize Manifest
 cat <<EOF > "$MANIFEST"
 {
   "vendor": "Accmoveon Technologies",
   "collector": "GCP-Enterprise-ReadOnly",
   "package_scope": "Package $PACKAGE",
-  "timestamp_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "executor": "$(gcloud config get-value account 2>/dev/null || echo 'unknown')",
+  "timestamp_utc": "$TIMESTAMP_UTC",
+  "executor": "$EXECUTOR_ACCOUNT",
   "projects_scanned": []
 }
 EOF
 
-# Helper: Check if API is enabled before calling (prevents noisy errors & delays)
+# Helper: Check if API is in the current project's enabled API list
 is_api_enabled() {
-  local proj="$1"
-  local api="$2"
-  echo "$ENABLED_APIS" | grep -q "^${api}$"
+  local api="$1"
+  echo "$ENABLED_APIS" | grep -qx "$api"
 }
 
-# Helper: Safe execution wrapper
+# Helper: Safe execution wrapper for JSON-outputting commands
 safe_run() {
-  local desc="$1"; local outfile="$2"; shift 2
+  local desc="$1"
+  local outfile="$2"
+  shift 2
   if "$@" > "$outfile" 2>>"$ERROR_LOG"; then
     log_ok "$desc"
   else
-    log_skip "$desc (Insufficient read permissions or empty scope)"
+    log_skip "$desc (Insufficient read permissions, API disabled, or empty scope)"
     echo "[]" > "$outfile"
   fi
 }
@@ -60,11 +73,24 @@ echo " Accmoveon Technologies | Enterprise Cloud Assessment Collector"
 echo " Mode: Read-Only | Scope: Package $PACKAGE"
 echo "======================================================================"
 
-PROJECTS=$(gcloud projects list --filter="lifecycleState:ACTIVE" --format="value(projectId)" 2>>"$ERROR_LOG")
+PROJECTS=$(gcloud projects list --filter="lifecycleState:ACTIVE" --format="value(projectId)" 2>>"$ERROR_LOG" || true)
 
 if [ -z "$PROJECTS" ]; then
-  echo "No active projects found. Verify 'roles/viewer' or 'roles/browser' is assigned."
+  log_skip "No active projects found. Verify 'roles/viewer' or 'roles/browser' is assigned."
   exit 1
+fi
+
+# Record scanned projects in manifest safely if python3 or jq is available
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import json, sys
+manifest_path, projects = sys.argv[1], sys.argv[2:]
+with open(manifest_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+data["projects_scanned"] = projects
+with open(manifest_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+' "$MANIFEST" $PROJECTS 2>>"$ERROR_LOG" || true
 fi
 
 for PROJ in $PROJECTS; do
@@ -73,80 +99,134 @@ for PROJ in $PROJECTS; do
   P_DIR="$OUT_DIR/$PROJ"
   mkdir -p "$P_DIR"/{finops,inventory,security,databases,genai}
 
-  # Fetch all enabled APIs in one fast call
+  # Fetch all enabled APIs once per project
   ENABLED_APIS=$(gcloud services list --project="$PROJ" --enabled --format="value(config.name)" 2>>"$ERROR_LOG" || true)
   echo "$ENABLED_APIS" > "$P_DIR/enabled_apis.txt"
 
-  # ----------------------------------------------------------------------------
-  # PACKAGE A & B: FinOps, Billing & Compute Inventory
-  # ----------------------------------------------------------------------------
-  if is_api_enabled "$PROJ" "cloudbilling.googleapis.com"; then
+  # --------------------------------------------------------------------------
+  # PACKAGE A & B: FinOps, Billing Mapping & Compute/Serverless Inventory
+  # --------------------------------------------------------------------------
+  if is_api_enabled "cloudbilling.googleapis.com"; then
     safe_run "Billing Account Mapping" "$P_DIR/finops/billing_account.json" \
       gcloud beta billing projects describe "$PROJ" --format=json
   else
     log_skip "Billing API not enabled on $PROJ"
   fi
 
-  if is_api_enabled "$PROJ" "compute.googleapis.com"; then
+  ACTIVE_ZONES=""
+  ACTIVE_REGIONS=""
+
+  if is_api_enabled "compute.googleapis.com"; then
     safe_run "Compute Instances" "$P_DIR/inventory/compute_instances.json" \
       gcloud compute instances list --project="$PROJ" --format=json
     safe_run "Unattached Persistent Disks" "$P_DIR/inventory/unattached_disks.json" \
       gcloud compute disks list --project="$PROJ" --filter="-users:*" --format=json
     safe_run "Unused Static IPs" "$P_DIR/inventory/unused_ips.json" \
       gcloud compute addresses list --project="$PROJ" --filter="status=RESERVED" --format=json
-    
-    # Discover active zones & regions dynamically for accurate Recommender scanning
-    ACTIVE_ZONES=$(gcloud compute instances list --project="$PROJ" --format="value(zone.basename())" 2>/dev/null | sort -u)
-    ACTIVE_REGIONS=$(echo "$ACTIVE_ZONES" | sed 's/-[a-z]$//' | sort -u)
+
+    # Discover active zones & regions dynamically for Recommender scanning
+    ACTIVE_ZONES=$(gcloud compute instances list --project="$PROJ" --format="value(zone.basename())" 2>>"$ERROR_LOG" | sort -u || true)
+    ACTIVE_REGIONS=$(echo "$ACTIVE_ZONES" | sed -E 's/-[a-z]+$//' | sort -u || true)
   else
     log_skip "Compute Engine API not enabled on $PROJ"
-    ACTIVE_ZONES=""
-    ACTIVE_REGIONS=""
   fi
 
-  if is_api_enabled "$PROJ" "recommender.googleapis.com"; then
-    # Zonal VM Right-sizing (only checks zones where VMs actually exist)
-    echo "[]" > "$P_DIR/finops/MachineTypeRecommender.json"
-    for ZONE in $ACTIVE_ZONES; do
-      safe_run "VM Right-Sizing ($ZONE)" "$P_DIR/finops/vm_rec_${ZONE}.json" \
-        gcloud recommender recommendations list --project="$PROJ" --location="$ZONE" \
-        --recommender="google.compute.instance.MachineTypeRecommender" --format=json
-    done
+  if is_api_enabled "recommender.googleapis.com"; then
+    if [ -n "$ACTIVE_ZONES" ]; then
+      for ZONE in $ACTIVE_ZONES; do
+        safe_run "VM Right-Sizing ($ZONE)" "$P_DIR/finops/vm_rec_${ZONE}.json" \
+          gcloud recommender recommendations list --project="$PROJ" --location="$ZONE" \
+          --recommender="google.compute.instance.MachineTypeRecommender" --format=json
+      done
+    else
+      log_skip "No active VM zones on $PROJ for MachineTypeRecommender"
+    fi
 
-    # Regional CUD Recommendations
-    for REGION in $ACTIVE_REGIONS; do
-      safe_run "CUD Commitments ($REGION)" "$P_DIR/finops/cud_rec_${REGION}.json" \
-        gcloud recommender recommendations list --project="$PROJ" --location="$REGION" \
-        --recommender="google.compute.commitment.UsageCommitmentRecommender" --format=json
-    done
+    if [ -n "$ACTIVE_REGIONS" ]; then
+      for REGION in $ACTIVE_REGIONS; do
+        safe_run "CUD Commitments ($REGION)" "$P_DIR/finops/cud_rec_${REGION}.json" \
+          gcloud recommender recommendations list --project="$PROJ" --location="$REGION" \
+          --recommender="google.compute.commitment.UsageCommitmentRecommender" --format=json
+      done
+    else
+      log_skip "No active VM regions on $PROJ for UsageCommitmentRecommender"
+    fi
   else
-    log_skip "Recommender API not enabled on $PROJ (Skipping FinOps recommendations)"
+    log_skip "Recommender API not enabled on $PROJ"
   fi
 
-  # Container & Serverless Inventory
-  if is_api_enabled "$PROJ" "container.googleapis.com"; then
+  if is_api_enabled "container.googleapis.com"; then
     safe_run "GKE Clusters" "$P_DIR/inventory/gke_clusters.json" \
       gcloud container clusters list --project="$PROJ" --format=json
   fi
 
-  if is_api_enabled "$PROJ" "run.googleapis.com"; then
+  if is_api_enabled "run.googleapis.com"; then
     safe_run "Cloud Run Services" "$P_DIR/inventory/cloud_run.json" \
       gcloud run services list --project="$PROJ" --platform=managed --format=json
   fi
 
-  # ----------------------------------------------------------------------------
-  # PACKAGE B ONLY: Deep Security, IAM, Databases & GenAI Architecture
-  # ----------------------------------------------------------------------------
+  # --------------------------------------------------------------------------
+  # BigQuery Detailed Billing Export (Scanned per project without breaking loop)
+  # --------------------------------------------------------------------------
+  if is_api_enabled "bigquery.googleapis.com" && command -v bq >/dev/null 2>&1; then
+    DATASETS=$(bq --project_id="$PROJ" ls --format=json 2>>"$ERROR_LOG" | \
+      { command -v jq >/dev/null 2>&1 && jq -r '.[].datasetReference.datasetId // empty' || true; })
+
+    for DS in $DATASETS; do
+      [ -z "$DS" ] && continue
+      BILLING_TABLE=$(bq --project_id="$PROJ" ls "$DS" 2>>"$ERROR_LOG" | \
+        grep -oE 'gcp_billing_export_resource_v1_[A-Za-z0-9_]+' | head -n 1 || true)
+
+      if [ -n "$BILLING_TABLE" ]; then
+        log_ok "Found Detailed Billing Export: ${PROJ}.${DS}.${BILLING_TABLE}"
+        TMP_BILLING_CSV="$P_DIR/finops/billing_export_raw.csv"
+        SQL_QUERY="SELECT
+          project.id AS project_id,
+          project.name AS project_name,
+          service.description AS service_description,
+          sku.description AS sku_description,
+          IFNULL(resource.name, 'UNSPECIFIED') AS resource_name,
+          IFNULL(location.region, 'global') AS region,
+          TO_JSON_STRING(labels) AS labels,
+          ROUND(SUM(usage.amount), 2) AS usage_amount,
+          ANY_VALUE(usage.unit) AS usage_unit,
+          ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS net_cost
+        FROM \`${PROJ}.${DS}.${BILLING_TABLE}\`
+        WHERE usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+        GROUP BY 1,2,3,4,5,6,7
+        HAVING net_cost > 0
+        ORDER BY net_cost DESC"
+
+        if bq --project_id="$PROJ" query --use_legacy_sql=false --format=csv --max_rows=50000 "$SQL_QUERY" > "$TMP_BILLING_CSV" 2>>"$ERROR_LOG"; then
+          if [ -s "$TMP_BILLING_CSV" ]; then
+            if [ "$BILLING_HEADER_WRITTEN" = false ]; then
+              head -n 1 "$TMP_BILLING_CSV" > "$BILLING_CSV"
+              BILLING_HEADER_WRITTEN=true
+            fi
+            tail -n +2 "$TMP_BILLING_CSV" >> "$BILLING_CSV"
+            log_ok "Appended billing rows from ${PROJ}.${DS}.${BILLING_TABLE}"
+          fi
+        else
+          log_skip "Failed querying billing table ${PROJ}.${DS}.${BILLING_TABLE} (Check BigQuery permissions)"
+        fi
+        break
+      fi
+    done
+  fi
+
+  # --------------------------------------------------------------------------
+  # PACKAGE B ONLY: Security, IAM, Databases & GenAI Architecture
+  # --------------------------------------------------------------------------
   if [ "$PACKAGE" == "B" ]; then
     safe_run "Project IAM Policy" "$P_DIR/security/iam_policy.json" \
       gcloud projects get-iam-policy "$PROJ" --format=json
 
-    if is_api_enabled "$PROJ" "storage.googleapis.com"; then
+    if is_api_enabled "storage.googleapis.com"; then
       safe_run "GCS Buckets Security Posture" "$P_DIR/security/gcs_buckets.json" \
         gcloud storage buckets list --project="$PROJ" --format="json(name,location,storageClass,iamConfiguration)"
     fi
 
-    if is_api_enabled "$PROJ" "securitycenter.googleapis.com"; then
+    if is_api_enabled "securitycenter.googleapis.com"; then
       safe_run "SCC High/Critical Findings" "$P_DIR/security/scc_high_critical.json" \
         gcloud scc findings list "projects/$PROJ" \
         --filter='state="ACTIVE" AND (severity="HIGH" OR severity="CRITICAL")' --format=json
@@ -154,17 +234,17 @@ for PROJ in $PROJECTS; do
       log_skip "Security Command Center API not enabled on $PROJ"
     fi
 
-    if is_api_enabled "$PROJ" "sqladmin.googleapis.com"; then
+    if is_api_enabled "sqladmin.googleapis.com"; then
       safe_run "Cloud SQL Instances" "$P_DIR/databases/cloudsql_instances.json" \
         gcloud sql instances list --project="$PROJ" --format=json
     fi
 
-    if is_api_enabled "$PROJ" "alloydb.googleapis.com"; then
+    if is_api_enabled "alloydb.googleapis.com"; then
       safe_run "AlloyDB Clusters" "$P_DIR/databases/alloydb_clusters.json" \
         gcloud alloydb clusters list --project="$PROJ" --region=- --format=json
     fi
 
-    if is_api_enabled "$PROJ" "aiplatform.googleapis.com"; then
+    if is_api_enabled "aiplatform.googleapis.com"; then
       for AI_REG in us-central1 asia-south1 europe-west1; do
         safe_run "Vertex AI Endpoints ($AI_REG)" "$P_DIR/genai/vertex_endpoints_${AI_REG}.json" \
           gcloud ai endpoints list --project="$PROJ" --region="$AI_REG" --format=json
@@ -187,5 +267,5 @@ echo "======================================================================"
 # Auto-trigger Cloud Shell browser download if running inside Cloud Shell
 if [ "${CLOUD_SHELL:-false}" == "true" ]; then
   log_info "Initiating automatic browser download..."
-  cloudshell download "$ARCHIVE_NAME" "${ARCHIVE_NAME}.sha256"
+  cloudshell download "$ARCHIVE_NAME" "${ARCHIVE_NAME}.sha256" || true
 fi
