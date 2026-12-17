@@ -5,8 +5,14 @@
 # ==============================================================================
 set -uo pipefail
 
-# 1. Enforce strict non-interactive mode (prevents "(y/N)" prompts on disabled APIs)
+# 1. Enforce strict non-interactive mode & quiet third-party dependency warnings
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+export PYTHONWARNINGS="ignore"
+
+# Helper: Filter out known harmless CLI warnings from stderr before logging
+log_stderr() {
+  grep -vE "RequestsDependencyWarning|urllib3 .* or chardet .*/charset_normalizer .* doesn't match a supported|warnings\.warn\(\"urllib3|The following filter keys were not present in any resource : users" || true
+}
 
 # Package selection (defaults to B; normalizes lowercase 'a'/'b')
 RAW_PKG="${1:-B}"
@@ -60,7 +66,7 @@ safe_run() {
   local desc="$1"
   local outfile="$2"
   shift 2
-  if "$@" > "$outfile" 2>>"$ERROR_LOG"; then
+  if "$@" > "$outfile" 2> >(log_stderr >>"$ERROR_LOG"); then
     log_ok "$desc"
   else
     log_skip "$desc (Insufficient read permissions, API disabled, or empty scope)"
@@ -73,14 +79,14 @@ echo " Accmoveon Technologies | Enterprise Cloud Assessment Collector"
 echo " Mode: Read-Only | Scope: Package $PACKAGE"
 echo "======================================================================"
 
-PROJECTS=$(gcloud projects list --filter="lifecycleState:ACTIVE" --format="value(projectId)" 2>>"$ERROR_LOG" || true)
+PROJECTS=$(gcloud projects list --filter="lifecycleState:ACTIVE" --format="value(projectId)" 2> >(log_stderr >>"$ERROR_LOG") || true)
 
 if [ -z "$PROJECTS" ]; then
   log_skip "No active projects found. Verify 'roles/viewer' or 'roles/browser' is assigned."
   exit 1
 fi
 
-# Record scanned projects in manifest safely if python3 or jq is available
+# Record scanned projects in manifest safely if python3 is available
 if command -v python3 >/dev/null 2>&1; then
   python3 -c '
 import json, sys
@@ -90,7 +96,7 @@ with open(manifest_path, "r", encoding="utf-8") as f:
 data["projects_scanned"] = projects
 with open(manifest_path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
-' "$MANIFEST" $PROJECTS 2>>"$ERROR_LOG" || true
+' "$MANIFEST" $PROJECTS 2> >(log_stderr >>"$ERROR_LOG") || true
 fi
 
 for PROJ in $PROJECTS; do
@@ -100,7 +106,7 @@ for PROJ in $PROJECTS; do
   mkdir -p "$P_DIR"/{finops,inventory,security,databases,genai}
 
   # Fetch all enabled APIs once per project
-  ENABLED_APIS=$(gcloud services list --project="$PROJ" --enabled --format="value(config.name)" 2>>"$ERROR_LOG" || true)
+  ENABLED_APIS=$(gcloud services list --project="$PROJ" --enabled --format="value(config.name)" 2> >(log_stderr >>"$ERROR_LOG") || true)
   echo "$ENABLED_APIS" > "$P_DIR/enabled_apis.txt"
 
   # --------------------------------------------------------------------------
@@ -125,7 +131,7 @@ for PROJ in $PROJECTS; do
       gcloud compute addresses list --project="$PROJ" --filter="status=RESERVED" --format=json
 
     # Discover active zones & regions dynamically for Recommender scanning
-    ACTIVE_ZONES=$(gcloud compute instances list --project="$PROJ" --format="value(zone.basename())" 2>>"$ERROR_LOG" | sort -u || true)
+    ACTIVE_ZONES=$(gcloud compute instances list --project="$PROJ" --format="value(zone.basename())" 2> >(log_stderr >>"$ERROR_LOG") | sort -u || true)
     ACTIVE_REGIONS=$(echo "$ACTIVE_ZONES" | sed -E 's/-[a-z]+$//' | sort -u || true)
   else
     log_skip "Compute Engine API not enabled on $PROJ"
@@ -169,12 +175,12 @@ for PROJ in $PROJECTS; do
   # BigQuery Detailed Billing Export (Scanned per project without breaking loop)
   # --------------------------------------------------------------------------
   if is_api_enabled "bigquery.googleapis.com" && command -v bq >/dev/null 2>&1; then
-    DATASETS=$(bq --project_id="$PROJ" ls --format=json 2>>"$ERROR_LOG" | \
+    DATASETS=$(bq --project_id="$PROJ" ls --format=json 2> >(log_stderr >>"$ERROR_LOG") | \
       { command -v jq >/dev/null 2>&1 && jq -r '.[].datasetReference.datasetId // empty' || true; })
 
     for DS in $DATASETS; do
       [ -z "$DS" ] && continue
-      BILLING_TABLE=$(bq --project_id="$PROJ" ls "$DS" 2>>"$ERROR_LOG" | \
+      BILLING_TABLE=$(bq --project_id="$PROJ" ls "$DS" 2> >(log_stderr >>"$ERROR_LOG") | \
         grep -oE 'gcp_billing_export_resource_v1_[A-Za-z0-9_]+' | head -n 1 || true)
 
       if [ -n "$BILLING_TABLE" ]; then
@@ -197,7 +203,7 @@ for PROJ in $PROJECTS; do
         HAVING net_cost > 0
         ORDER BY net_cost DESC"
 
-        if bq --project_id="$PROJ" query --use_legacy_sql=false --format=csv --max_rows=50000 "$SQL_QUERY" > "$TMP_BILLING_CSV" 2>>"$ERROR_LOG"; then
+        if bq --project_id="$PROJ" query --use_legacy_sql=false --format=csv --max_rows=50000 "$SQL_QUERY" > "$TMP_BILLING_CSV" 2> >(log_stderr >>"$ERROR_LOG"); then
           if [ -s "$TMP_BILLING_CSV" ]; then
             if [ "$BILLING_HEADER_WRITTEN" = false ]; then
               head -n 1 "$TMP_BILLING_CSV" > "$BILLING_CSV"
