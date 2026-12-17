@@ -11,13 +11,14 @@ Click the button matching your engagement scope to launch Google Cloud Shell, cl
 * **Package A (FinOps, Billing & Compute Optimization):**
 [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/AccmoveonDev/gcp-audit-collector&cloudshell_tutorial=tutorial.md)
 * **Package B (Full Architecture, Security, Databases & GenAI Audit):**
-  [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/AccmoveonDev/gcp-audit-collector&cloudshell_tutorial=tutorial.md&cloudshell_command=bash%20collect_gcp_telemetry.sh%20B)
+  [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/AccmoveonDev/gcp-audit-collector&cloudshell_tutorial=tutorial.md)
 
 ---
 
 ## InfoSec Transparency & Data Governance
 
 * **Zero Write Operations:** The script enforces `CLOUDSDK_CORE_DISABLE_PROMPTS=1` and executes only `list` and `describe` operations. It never enables APIs, modifies IAM policies, or reads application data/payloads inside databases or storage buckets.
+* **AUTO_ENABLE_APIS=false** can be passed when running under strict read-only accounts (AUTO_ENABLE_APIS=false bash collect_gcp_telemetry.sh A).
 * **Client-Controlled Output:** Telemetry is packaged locally into a `.tar.gz` archive with a SHA-256 checksum and downloaded directly to your workstation for internal review before sharing.
 
 ### Command & Scope Matrix
